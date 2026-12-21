@@ -3,43 +3,48 @@ const express = require("express");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const crypto = require("crypto");
-const nodemailer = require("nodemailer");
+const { BrevoClient } = require("@getbrevo/brevo");
 
 const User = require("../models/User");
 const protect = require("../middleware/authMiddleware");
 
 const router = express.Router();
 
-// EMAIL TRANSPORTER
-const createEmailTransporter = () => {
 
-  // TEMPORARY SMTP CONFIGURATION DIAGNOSTIC
-  console.log("SMTP Configuration Check:", {
-    SMTP_HOST: !!process.env.SMTP_HOST,
-    SMTP_PORT: !!process.env.SMTP_PORT,
-    SMTP_USER: !!process.env.SMTP_USER,
-    SMTP_PASS: !!process.env.SMTP_PASS,
-    EMAIL_FROM: !!process.env.EMAIL_FROM,
-    CLIENT_URL: !!process.env.CLIENT_URL,
-  });
-
-  if (
-    !process.env.SMTP_HOST ||
-    !process.env.SMTP_PORT ||
-    !process.env.SMTP_USER ||
-    !process.env.SMTP_PASS
-  ) {
-    throw new Error("Email SMTP configuration is missing in .env");
+// BREVO EMAIL CLIENT
+const createBrevoClient = () => {
+  if (!process.env.BREVO_API_KEY) {
+    throw new Error("BREVO_API_KEY is missing in .env");
   }
 
-  return nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: Number(process.env.SMTP_PORT),
-    secure: process.env.SMTP_SECURE === "true",
-    auth: {
-      user: process.env.SMTP_USER,
-      pass: process.env.SMTP_PASS,
-    },
+  if (!process.env.BREVO_SENDER_EMAIL) {
+    throw new Error("BREVO_SENDER_EMAIL is missing in .env");
+  }
+
+  if (!process.env.BREVO_SENDER_NAME) {
+    throw new Error("BREVO_SENDER_NAME is missing in .env");
+  }
+
+  return new BrevoClient({
+    apiKey: process.env.BREVO_API_KEY,
+    timeoutInSeconds: 30,
+    maxRetries: 2,
+  });
+};
+
+
+// ESCAPE HTML CONTENT
+const escapeHtml = (value) => {
+  return String(value).replace(/[&<>"']/g, (character) => {
+    const entities = {
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    };
+
+    return entities[character];
   });
 };
 
@@ -236,14 +241,32 @@ router.post("/forgot-password", async (req, res) => {
       `${frontendUrl}/reset-password/${resetToken}`;
 
     try {
-      const transporter = createEmailTransporter();
+      // Initialize Brevo client
+      const brevo = createBrevoClient();
 
-      await transporter.sendMail({
-        from: process.env.EMAIL_FROM || process.env.SMTP_USER,
-        to: user.email,
-        subject: "Reset Your InterviewAI Password",
+      // Escape dynamic HTML values
+      const safeName = escapeHtml(user.name);
+      const safeResetUrl = escapeHtml(resetUrl);
 
-        text: `Hello ${user.name},
+      // Send password reset email using Brevo API
+      const emailResponse =
+        await brevo.transactionalEmails.sendTransacEmail({
+
+          sender: {
+            name: process.env.BREVO_SENDER_NAME,
+            email: process.env.BREVO_SENDER_EMAIL,
+          },
+
+          to: [
+            {
+              email: user.email,
+              name: user.name,
+            },
+          ],
+
+          subject: "Reset Your InterviewAI Password",
+
+          textContent: `Hello ${user.name},
 
 We received a request to reset your InterviewAI password.
 
@@ -253,49 +276,66 @@ ${resetUrl}
 
 This link expires in 15 minutes.
 
-If you did not request this, you can safely ignore this email.`,
+If you did not request this, you can safely ignore this email.
 
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 25px; color: #222;">
-            <h2>Password Reset Request</h2>
+InterviewAI Team`,
 
-            <p>Hello ${user.name},</p>
+          htmlContent: `
+            <div style="
+              font-family: Arial, sans-serif;
+              max-width: 600px;
+              margin: auto;
+              padding: 25px;
+              color: #222;
+            ">
 
-            <p>
-              We received a request to reset your InterviewAI account password.
-            </p>
+              <h2>Password Reset Request</h2>
 
-            <p>
-              Click the button below to create a new password.
-            </p>
+              <p>Hello ${safeName},</p>
 
-            <a
-              href="${resetUrl}"
-              style="
-                display: inline-block;
-                padding: 12px 24px;
-                background: #6d4aff;
-                color: white;
-                text-decoration: none;
-                border-radius: 8px;
-                font-weight: bold;
-              "
-            >
-              Reset Password
-            </a>
+              <p>
+                We received a request to reset your
+                InterviewAI account password.
+              </p>
 
-            <p style="margin-top: 25px;">
-              This link expires in 15 minutes.
-            </p>
+              <p>
+                Click the button below to create a new password.
+              </p>
 
-            <p>
-              If you did not request a password reset, you can safely ignore this email.
-            </p>
+              <a
+                href="${safeResetUrl}"
+                style="
+                  display: inline-block;
+                  padding: 12px 24px;
+                  background: #6d4aff;
+                  color: white;
+                  text-decoration: none;
+                  border-radius: 8px;
+                  font-weight: bold;
+                "
+              >
+                Reset Password
+              </a>
 
-            <p>InterviewAI Team</p>
-          </div>
-        `,
-      });
+              <p style="margin-top: 25px;">
+                This link expires in 15 minutes.
+              </p>
+
+              <p>
+                If you did not request a password reset,
+                you can safely ignore this email.
+              </p>
+
+              <p>InterviewAI Team</p>
+
+            </div>
+          `,
+        });
+
+      console.log(
+        "Brevo Password Reset Email Sent:",
+        emailResponse.messageId
+      );
 
     } catch (emailError) {
 
@@ -304,6 +344,12 @@ If you did not request this, you can safely ignore this email.`,
       user.resetPasswordExpires = undefined;
 
       await user.save();
+
+      console.error(
+        "Brevo Email Error:",
+        emailError.statusCode || "",
+        emailError.message
+      );
 
       throw emailError;
     }
